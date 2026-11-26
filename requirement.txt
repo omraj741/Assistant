@@ -1,6 +1,8 @@
 langchain
+langchain-core
 langgraph
 langchain-openai
+langchain-text-splitters
 python-dotenv
 langchain-google-genai
 langchain-anthropic

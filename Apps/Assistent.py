@@ -1,4 +1,8 @@
 from dotenv import load_dotenv
+# DATABASE: load POSTGRES_HOST, POSTGRES_PORT, POSTGRES_DATABASE,
+# POSTGRES_USER, and POSTGRES_PASSWORD from the project .env file.
+# Start PostgreSQL in Windows with:
+#   Start-Service postgresql-x64-18
 load_dotenv()
 
 import os
@@ -9,6 +13,8 @@ import time
 import uuid
 from dataclasses import dataclass
 from typing import Any
+
+# LLM, agent, and tool integrations
 from aiohttp import ClientError
 from langchain_core.tools import tool
 from langchain.tools import ToolRuntime
@@ -17,9 +23,18 @@ from langchain_groq import ChatGroq
 from langchain.agents import create_agent
 from langgraph.checkpoint.memory import MemorySaver
 from toolbox_langchain import ToolboxClient
+from langchain_community.document_loaders import PyPDFLoader
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_community.vectorstores import InMemoryVectorStore
+from langchain_openai import OpenAIEmbeddings
+from pathlib import Path
 
 
-TOOLBOX_URL = os.getenv("TOOLBOX_URL", "http://127.0.0.1:5000")
+# MCP TOOLBOX: run this database bridge on http://127.0.0.1:5000.
+# The toolbox_reads database settings from postgres_tools.yaml.
+# Example Toolbox command:
+#   toolbox --config Apps/postgres_tools.yaml --port 5000 --enable-api
+TOOLBOX_URL = os.getenv("TOOLBOX_URL", "http://127.0.0.1:5001")
 TOOLSET_NAME = "postgres-toolset"
 
 
@@ -71,6 +86,7 @@ export default function (component) {
 )
 
 
+# TOOL: Google search
 @tool
 def search_google(query: str) -> str:
     """Search Google using SearchApi and return the top results."""
@@ -210,6 +226,7 @@ def _get_city_from_coordinates(latitude: float, longitude: float) -> str:
     return f"Your approximate city is {city_name}."
 
 
+# TOOL: Weather lookup using the user's location or a named city
 @tool
 def get_weather(runtime: ToolRuntime[LocationContext, Any], city: str = "") -> str:
     """Get weather for a city, or the user's browser location when city is omitted."""
@@ -316,33 +333,121 @@ def _asks_for_city_name(query: str) -> bool:
     )
 
 
+# MCP TOOLBOX: Reusable PostgreSQL tool client
 @st.cache_resource
 def create_toolbox_client() -> ToolboxClient:
     return ToolboxClient(TOOLBOX_URL)
 
 
-@st.cache_resource
-def create_qna_agent():
-    postgres_tools = create_toolbox_client().load_toolset(TOOLSET_NAME)
+# AGENT: Combines the tools and system instructions
+def create_qna_agent(retrieve_context=None):
+    tools = [search_google, get_weather]
+    if retrieve_context is not None:
+        tools.insert(0, retrieve_context)
+    else:
+        tools.extend(create_toolbox_client().load_toolset(TOOLSET_NAME))
+
+    # SYSTEM PROMPT: Instructions that control agent behavior
+    system_prompt = (
+        "You are a helpful assistant that can search Google and provide current weather "
+        "using the weather tool. For weather requests without a named city, call get_weather "
+        "without a city so it uses the user's browser location. Ask for a city only if current "
+        "location is unavailable. Never invent weather conditions."
+    )
+    if retrieve_context is not None:
+        system_prompt += (
+            " The uploaded documents are available through retrieve_context. "
+            "Always call retrieve_context for questions about their contents. "
+            "Answer only from retrieved context when the question is document-specific."
+        )
+    else:
+        system_prompt += (
+            " For PostgreSQL questions, use the execute_sql tool and PostgreSQL syntax. "
+            "Never claim a database operation succeeded unless the tool confirms it. "
+            "Before destructive operations, explain the effect and ask the user to confirm."
+        )
+
+    # LLM: Groq-hosted model and agent configuration
     return create_agent(
         model=ChatGroq(model="openai/gpt-oss-20b"),
-        tools=[search_google, get_weather, *postgres_tools],
+        tools=tools,
         checkpointer=MemorySaver(),
         context_schema=LocationContext,
-        system_prompt=(
-            "You are a helpful assistant that can search Google and provide current weather "
-            "using the weather tool. For weather requests without a named city, call get_weather "
-            "without a city so it uses the user's browser location. Ask for a city only if current "
-            "location is unavailable. Never invent weather conditions. For PostgreSQL questions, "
-            "use the execute_sql tool and PostgreSQL syntax. Never claim a database operation "
-            "succeeded unless the tool confirms it. Before destructive operations, explain the "
-            "effect and ask the user to confirm."
-        ),
+        system_prompt=system_prompt,
     )
 
 
+# RAG: Load, split, and index uploaded PDF documents
+def process_pdf_documents(uploaded_files):
+    upload_dir = Path(__file__).resolve().parent / "doc_files"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    documents = []
+    for uploaded_file in uploaded_files:
+        pdf_path = upload_dir / uploaded_file.name
+        pdf_path.write_bytes(uploaded_file.getvalue())
+        documents.extend(PyPDFLoader(str(pdf_path)).load())
+
+    splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
+    chunks = splitter.split_documents(documents)
+    if not chunks:
+        raise ValueError("The uploaded PDF contains no readable text.")
+
+    vector_store = InMemoryVectorStore.from_documents(
+        documents=chunks,
+        embedding=OpenAIEmbeddings(model="text-embedding-3-large"),
+    )
+    first_page_text = documents[0].page_content if documents else ""
+
+    @tool
+    def retrieve_context(query: str) -> str:
+        """Retrieve relevant text from the uploaded PDF documents for a user question."""
+        relevant_docs = vector_store.similarity_search(query=query, k=4)
+        context_parts = []
+        if first_page_text.strip():
+            context_parts.append(
+                "Beginning of the first document page:\n" + first_page_text
+            )
+        context_parts.extend(doc.page_content for doc in relevant_docs)
+        return "\n\n".join(context_parts) or "No relevant document text found."
+
+    return retrieve_context, [file.name for file in uploaded_files]
+
+
+if "rag_documents" not in st.session_state:
+    st.session_state.rag_documents = []
+if "rag_retrieve_tool" not in st.session_state:
+    st.session_state.rag_retrieve_tool = None
+
 st.title("I'm your personal assistant")
 st.caption("PostgreSQL requests use MCP Toolbox; keep the Toolbox server running.")
+
+with st.sidebar:
+    st.subheader("Document knowledge")
+    uploaded_files = st.file_uploader(
+        "Upload PDF documents",
+        type=["pdf"],
+        accept_multiple_files=True,
+        key="rag_pdf_uploader",
+    )
+    if uploaded_files and not st.session_state.rag_documents:
+        with st.spinner("Loading and indexing PDF documents..."):
+            try:
+                retrieve_context, document_names = process_pdf_documents(uploaded_files)
+                st.session_state.rag_retrieve_tool = retrieve_context
+                st.session_state.rag_documents = document_names
+            except Exception as error:
+                st.error(f"Could not process the uploaded PDFs: {error}")
+
+    if st.session_state.rag_documents:
+        st.success(
+            "Indexed: " + ", ".join(st.session_state.rag_documents)
+        )
+        if st.button("Clear document knowledge"):
+            st.session_state.rag_documents = []
+            st.session_state.rag_retrieve_tool = None
+            st.session_state.rag_pdf_uploader = None
+            st.rerun()
 
 _LOCATION_KEY = "browser_location"
 _location_state = st.session_state.get(_LOCATION_KEY, {})
@@ -445,7 +550,9 @@ if query:
             )
     else:
         try:
-            agent = create_qna_agent()
+            # AGENT INVOCATION: Send the user question to the LLM agent
+            retrieve_context = st.session_state.rag_retrieve_tool
+            agent = create_qna_agent(retrieve_context)
         except ClientError as error:
             st.error(
                 f"Could not load tools from MCP Toolbox at {TOOLBOX_URL}. "
