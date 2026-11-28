@@ -5,25 +5,32 @@ from dotenv import load_dotenv
 #   Start-Service postgresql-x64-18
 load_dotenv()
 
+import csv
+import hashlib
+import io
 import os
 import re
 import requests
 import threading
 import time
+import tempfile
 import uuid
 from dataclasses import dataclass
 from typing import Any
 
 # LLM, agent, and tool integrations
 from aiohttp import ClientError
+from langchain_core.documents import Document
 from langchain_core.tools import tool
 from langchain.tools import ToolRuntime
 import streamlit as st
+import pandas as pd
+from openai import OpenAIError
 from langchain_groq import ChatGroq
 from langchain.agents import create_agent
 from langgraph.checkpoint.memory import MemorySaver
 from toolbox_langchain import ToolboxClient
-from langchain_community.document_loaders import PyPDFLoader
+from langchain_community.document_loaders import CSVLoader, PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.vectorstores import InMemoryVectorStore
 from langchain_openai import OpenAIEmbeddings
@@ -342,9 +349,15 @@ def create_toolbox_client() -> ToolboxClient:
 # AGENT: Combines the tools and system instructions
 def create_qna_agent(retrieve_context=None):
     tools = [search_google, get_weather]
+    retrieve_csv_context = st.session_state.csv_retrieve_tool
+    has_uploaded_context = (
+        retrieve_context is not None or retrieve_csv_context is not None
+    )
     if retrieve_context is not None:
         tools.insert(0, retrieve_context)
-    else:
+    if retrieve_csv_context is not None:
+        tools.insert(0, retrieve_csv_context)
+    if not has_uploaded_context:
         tools.extend(create_toolbox_client().load_toolset(TOOLSET_NAME))
 
     # SYSTEM PROMPT: Instructions that control agent behavior
@@ -360,7 +373,14 @@ def create_qna_agent(retrieve_context=None):
             "Always call retrieve_context for questions about their contents. "
             "Answer only from retrieved context when the question is document-specific."
         )
-    else:
+    if retrieve_csv_context is not None:
+        system_prompt += (
+            " The uploaded CSV is available through retrieve_csv_context. "
+            "Use it for questions about the CSV. Exact quoted values are checked "
+            "against the full CSV before semantic retrieval; prefer exact matching "
+            "rows, and do not infer dataset-wide statistics from retrieved rows."
+        )
+    if not has_uploaded_context:
         system_prompt += (
             " For PostgreSQL questions, use the execute_sql tool and PostgreSQL syntax. "
             "Never claim a database operation succeeded unless the tool confirms it. "
@@ -414,10 +434,129 @@ def process_pdf_documents(uploaded_files):
     return retrieve_context, [file.name for file in uploaded_files]
 
 
+def _find_exact_csv_matches(dataframe, query: str) -> str | None:
+    quoted_phrases = re.findall(r'["“]([^"”]+)["”]', query)
+    for phrase in quoted_phrases:
+        normalized_phrase = re.sub(r"\s+", " ", phrase).strip().casefold()
+        if not normalized_phrase:
+            continue
+
+        match_mask = pd.Series(False, index=dataframe.index, dtype=bool)
+        for column_position in range(dataframe.shape[1]):
+            values = (
+                dataframe.iloc[:, column_position]
+                .astype("string")
+                .fillna("")
+                .str.replace(r"\s+", " ", regex=True)
+                .str.casefold()
+            )
+            match_mask |= values.str.contains(
+                re.escape(normalized_phrase),
+                regex=True,
+                na=False,
+            )
+
+        matches = dataframe.loc[match_mask]
+        if matches.empty:
+            continue
+
+        formatted_rows = []
+        for match_number, (_, row) in enumerate(matches.head(10).iterrows(), start=1):
+            fields = ", ".join(
+                f"{column}: {value}"
+                for column, value in zip(dataframe.columns, row.tolist())
+                if not pd.isna(value)
+            )
+            formatted_rows.append(f"Match {match_number}: {fields}")
+
+        return (
+            f"Exact CSV match for {phrase!r}: found {len(matches)} row(s).\n"
+            + "\n".join(formatted_rows)
+        )
+
+    return None
+
+
+def process_csv_document(uploaded_file):
+    csv_bytes = uploaded_file.getvalue()
+    if not csv_bytes:
+        raise ValueError("The uploaded CSV file is empty.")
+
+    try:
+        dataframe = pd.read_csv(io.BytesIO(csv_bytes), encoding="utf-8-sig")
+    except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError) as error:
+        raise ValueError(f"Could not read the CSV file: {error}") from error
+
+    if dataframe.empty:
+        raise ValueError("The CSV file contains no data rows.")
+
+    try:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            csv_path = Path(temp_dir) / "uploaded.csv"
+            csv_path.write_bytes(csv_bytes)
+            documents = CSVLoader(str(csv_path), encoding="utf-8-sig").load()
+    except (csv.Error, OSError, UnicodeDecodeError) as error:
+        raise ValueError(f"Could not load CSV rows: {error}") from error
+
+    if not documents:
+        raise ValueError("The CSV file contains no rows to index.")
+
+    numeric_columns = dataframe.select_dtypes(include="number")
+    overview = [
+        f"CSV file {uploaded_file.name} contains {len(dataframe)} rows "
+        f"and {len(dataframe.columns)} columns.",
+        "Column types:\n" + dataframe.dtypes.to_string(),
+        "Missing values per column:\n" + dataframe.isna().sum().to_string(),
+    ]
+    if not numeric_columns.empty:
+        overview.append(
+            "Numeric column statistics:\n"
+            + numeric_columns.describe().transpose().to_string()
+        )
+    documents.append(
+        Document(
+            page_content="\n\n".join(overview),
+            metadata={"source": uploaded_file.name, "type": "summary"},
+        )
+    )
+
+    splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
+    chunks = splitter.split_documents(documents)
+    if not chunks:
+        raise ValueError("The uploaded CSV contains no readable content.")
+
+    vector_store = InMemoryVectorStore.from_documents(
+        documents=chunks,
+        embedding=OpenAIEmbeddings(model="text-embedding-3-large"),
+    )
+
+    @tool
+    def retrieve_csv_context(query: str) -> str:
+        """Find exact quoted CSV values, then retrieve semantically relevant rows."""
+        exact_matches = _find_exact_csv_matches(dataframe, query)
+        if exact_matches:
+            return exact_matches
+
+        relevant_docs = vector_store.similarity_search(query=query, k=6)
+        return "\n\n".join(doc.page_content for doc in relevant_docs) or (
+            "No matching CSV content found."
+        )
+
+    return retrieve_csv_context, dataframe
+
+
 if "rag_documents" not in st.session_state:
     st.session_state.rag_documents = []
 if "rag_retrieve_tool" not in st.session_state:
     st.session_state.rag_retrieve_tool = None
+if "csv_upload_hash" not in st.session_state:
+    st.session_state.csv_upload_hash = None
+if "csv_retrieve_tool" not in st.session_state:
+    st.session_state.csv_retrieve_tool = None
+if "csv_dataframe" not in st.session_state:
+    st.session_state.csv_dataframe = None
+if "csv_processing_error" not in st.session_state:
+    st.session_state.csv_processing_error = None
 
 st.title("I'm your personal assistant")
 st.caption("PostgreSQL requests use MCP Toolbox; keep the Toolbox server running.")
@@ -448,6 +587,75 @@ with st.sidebar:
             st.session_state.rag_retrieve_tool = None
             st.session_state.rag_pdf_uploader = None
             st.rerun()
+
+    st.subheader("CSV analysis")
+    uploaded_csv = st.file_uploader(
+        "Upload a CSV file",
+        type=["csv"],
+        key="rag_csv_uploader",
+    )
+    if uploaded_csv is None:
+        st.session_state.csv_upload_hash = None
+        st.session_state.csv_retrieve_tool = None
+        st.session_state.csv_dataframe = None
+        st.session_state.csv_processing_error = None
+    else:
+        csv_bytes = uploaded_csv.getvalue()
+        csv_hash = hashlib.sha256(csv_bytes).hexdigest()
+        if csv_hash != st.session_state.csv_upload_hash:
+            st.session_state.csv_retrieve_tool = None
+            st.session_state.csv_dataframe = None
+            st.session_state.csv_processing_error = None
+            try:
+                with st.spinner("Reading and indexing CSV data..."):
+                    retrieve_csv_context, dataframe = process_csv_document(uploaded_csv)
+                st.session_state.csv_upload_hash = csv_hash
+                st.session_state.csv_retrieve_tool = retrieve_csv_context
+                st.session_state.csv_dataframe = dataframe
+            except (
+                OpenAIError,
+                OSError,
+                ValueError,
+                UnicodeDecodeError,
+            ) as error:
+                st.session_state.csv_upload_hash = csv_hash
+                st.session_state.csv_processing_error = str(error)
+
+        if st.session_state.csv_processing_error:
+            st.error(
+                f"Could not process {uploaded_csv.name}: "
+                f"{st.session_state.csv_processing_error}"
+            )
+        elif st.session_state.csv_dataframe is not None:
+            dataframe = st.session_state.csv_dataframe
+            st.success(
+                f"Indexed {uploaded_csv.name}: {len(dataframe):,} rows, "
+                f"{len(dataframe.columns):,} columns."
+            )
+            st.caption(
+                "Ask questions about this CSV in the chat. Its rows are sent to "
+                "the configured OpenAI embedding service for search."
+            )
+            with st.expander("Preview and summary", expanded=True):
+                st.dataframe(
+                    dataframe.head(100),
+                    width="stretch",
+                    alt=f"First 100 rows of {uploaded_csv.name}",
+                )
+                st.write("Missing values by column")
+                st.dataframe(
+                    dataframe.isna().sum().rename("Missing values").to_frame(),
+                    width="stretch",
+                    alt=f"Missing-value counts for {uploaded_csv.name}",
+                )
+                numeric_columns = dataframe.select_dtypes(include="number")
+                if not numeric_columns.empty:
+                    st.write("Numeric column statistics")
+                    st.dataframe(
+                        numeric_columns.describe().transpose(),
+                        width="stretch",
+                        alt=f"Numeric statistics for {uploaded_csv.name}",
+                    )
 
 _LOCATION_KEY = "browser_location"
 _location_state = st.session_state.get(_LOCATION_KEY, {})
