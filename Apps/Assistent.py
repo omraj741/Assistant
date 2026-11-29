@@ -14,9 +14,8 @@ import requests
 import threading
 import time
 import tempfile
-import uuid
 from dataclasses import dataclass
-from typing import Any
+from typing import Annotated, Any, TypedDict
 
 # LLM, agent, and tool integrations
 from aiohttp import ClientError
@@ -28,7 +27,8 @@ import pandas as pd
 from openai import OpenAIError
 from langchain_groq import ChatGroq
 from langchain.agents import create_agent
-from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
 from toolbox_langchain import ToolboxClient
 from langchain_community.document_loaders import CSVLoader, PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
@@ -41,7 +41,7 @@ from pathlib import Path
 # The toolbox_reads database settings from postgres_tools.yaml.
 # Example Toolbox command:
 #   toolbox --config Apps/postgres_tools.yaml --port 5000 --enable-api
-TOOLBOX_URL = os.getenv("TOOLBOX_URL", "http://127.0.0.1:5001")
+TOOLBOX_URL = os.getenv("TOOLBOX_URL", "http://127.0.0.1:5002")
 TOOLSET_NAME = "postgres-toolset"
 
 
@@ -49,6 +49,12 @@ TOOLSET_NAME = "postgres-toolset"
 class LocationContext:
     latitude: float | None = None
     longitude: float | None = None
+
+
+class FlowState(TypedDict, total=False):
+    messages: Annotated[list[Any], add_messages]
+    category: str
+    location_context: LocationContext
 
 
 _NOMINATIM_LOCK = threading.Lock()
@@ -346,55 +352,239 @@ def create_toolbox_client() -> ToolboxClient:
     return ToolboxClient(TOOLBOX_URL)
 
 
-# AGENT: Combines the tools and system instructions
-def create_qna_agent(retrieve_context=None):
-    tools = [search_google, get_weather]
+# GRAPH: Route questions to specialized agents and retain the general tools.
+def create_qna_graph(retrieve_context=None):
     retrieve_csv_context = st.session_state.csv_retrieve_tool
-    has_uploaded_context = (
-        retrieve_context is not None or retrieve_csv_context is not None
-    )
-    if retrieve_context is not None:
-        tools.insert(0, retrieve_context)
-    if retrieve_csv_context is not None:
-        tools.insert(0, retrieve_csv_context)
-    if not has_uploaded_context:
-        tools.extend(create_toolbox_client().load_toolset(TOOLSET_NAME))
 
-    # SYSTEM PROMPT: Instructions that control agent behavior
-    system_prompt = (
-        "You are a helpful assistant that can search Google and provide current weather "
-        "using the weather tool. For weather requests without a named city, call get_weather "
-        "without a city so it uses the user's browser location. Ask for a city only if current "
-        "location is unavailable. Never invent weather conditions."
+    llm = ChatGroq(model="openai/gpt-oss-20b")
+    google_agent = create_agent(
+        model=llm,
+        tools=[search_google],
+        system_prompt=(
+            "You are a web research specialist. Use search_google to find current "
+            "information, then summarize the relevant results accurately."
+        ),
     )
-    if retrieve_context is not None:
-        system_prompt += (
-            " The uploaded documents are available through retrieve_context. "
-            "Always call retrieve_context for questions about their contents. "
-            "Answer only from retrieved context when the question is document-specific."
-        )
-    if retrieve_csv_context is not None:
-        system_prompt += (
-            " The uploaded CSV is available through retrieve_csv_context. "
-            "Use it for questions about the CSV. Exact quoted values are checked "
-            "against the full CSV before semantic retrieval; prefer exact matching "
-            "rows, and do not infer dataset-wide statistics from retrieved rows."
-        )
-    if not has_uploaded_context:
-        system_prompt += (
-            " For PostgreSQL questions, use the execute_sql tool and PostgreSQL syntax. "
-            "Never claim a database operation succeeded unless the tool confirms it. "
-            "Before destructive operations, explain the effect and ask the user to confirm."
-        )
-
-    # LLM: Groq-hosted model and agent configuration
-    return create_agent(
-        model=ChatGroq(model="openai/gpt-oss-20b"),
-        tools=tools,
-        checkpointer=MemorySaver(),
+    weather_agent = create_agent(
+        model=llm,
+        tools=[get_weather],
         context_schema=LocationContext,
-        system_prompt=system_prompt,
+        system_prompt=(
+            "You are a weather specialist. Always use get_weather for current weather "
+            "information. If no city is specified, use the user's current location when "
+            "available. Never invent weather conditions."
+        ),
     )
+
+    @tool
+    def ask_google_agent(query: str) -> str:
+        """Delegate web research questions to the Google research specialist."""
+        result = google_agent.invoke(
+            {"messages": [{"role": "user", "content": query}]}
+        )
+        return result["messages"][-1].content
+
+    @tool
+    def ask_weather_agent(
+        query: str,
+        runtime: ToolRuntime[LocationContext, Any],
+    ) -> str:
+        """Delegate current weather questions to the weather specialist."""
+        result = weather_agent.invoke(
+            {"messages": [{"role": "user", "content": query}]},
+            context=runtime.context,
+        )
+        return result["messages"][-1].content
+
+    def create_general_agent():
+        tools = [ask_google_agent, ask_weather_agent]
+        if retrieve_context is not None:
+            tools.insert(0, retrieve_context)
+        if retrieve_csv_context is not None:
+            tools.insert(0, retrieve_csv_context)
+
+        # SYSTEM PROMPT: Instructions that control the general-purpose node.
+        system_prompt = (
+            "You are a helpful assistant. Delegate web research to ask_google_agent and "
+            "current weather questions to ask_weather_agent. Never invent weather conditions. "
+            "Never use uploaded files to answer questions about the live PostgreSQL database."
+        )
+        if retrieve_context is not None:
+            system_prompt += (
+                " The uploaded documents are available through retrieve_context. "
+                "Always call retrieve_context for questions about their contents. "
+                "Answer only from retrieved context when the question is document-specific."
+            )
+        if retrieve_csv_context is not None:
+            system_prompt += (
+                " The uploaded CSV is available through retrieve_csv_context. "
+                "Use it for questions about the CSV. Exact quoted values are checked "
+                "against the full CSV before semantic retrieval; prefer exact matching "
+                "rows, and do not infer dataset-wide statistics from retrieved rows."
+            )
+        return create_agent(
+            model=llm,
+            tools=tools,
+            context_schema=LocationContext,
+            system_prompt=system_prompt,
+        )
+
+    def create_database_agent():
+        database_tools = create_toolbox_client().load_toolset(TOOLSET_NAME)
+        return create_agent(
+            model=llm,
+            tools=database_tools,
+            system_prompt=(
+                "You answer questions using only the connected PostgreSQL database and "
+                "the execute_sql tool. Never use uploaded CSVs or documents as database "
+                "evidence, and never invent table names, schemas, or query results. "
+                "For a request to read or inspect the database, use PostgreSQL catalog "
+                "queries to discover available tables, then query relevant rows when "
+                "appropriate. Base every factual answer on execute_sql results. Before "
+                "any destructive operation, explain its effect and ask for confirmation."
+            ),
+        )
+
+    def CheckQuestionCatagory(state: FlowState) -> dict[str, str]:
+        messages = state.get("messages", [])
+        if not messages:
+            raise ValueError("Cannot route a question without a message.")
+
+        latest_message = messages[-1]
+        if isinstance(latest_message, dict):
+            query = latest_message.get("content")
+        else:
+            query = getattr(latest_message, "content", None)
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("The latest user message must contain text.")
+
+        recent_messages = []
+        for previous_message in messages[-6:-1]:
+            if isinstance(previous_message, dict):
+                role = previous_message.get("role", "message")
+                content = previous_message.get("content")
+            else:
+                role = getattr(previous_message, "type", "message")
+                content = getattr(previous_message, "content", None)
+            if isinstance(content, str):
+                recent_messages.append(f"{role}: {content}")
+        prior_context = "\n".join(recent_messages)
+
+        explicit_csv_request = re.search(
+            r"\b(?:csv|spreadsheet|uploaded file|uploaded dataset)\b",
+            query,
+            flags=re.IGNORECASE,
+        )
+        explicit_database_request = re.search(
+            r"\b(?:database|postgres(?:ql)?|sql|db)\b",
+            query,
+            flags=re.IGNORECASE,
+        )
+        named_table_request = re.search(
+            r"\b(?:my|the)\s+[\w.-]+\s+table\b",
+            query,
+            flags=re.IGNORECASE,
+        )
+        database_follow_up = (
+            re.search(
+                r"\b(?:database|postgres(?:ql)?|sql|db)\b",
+                prior_context,
+                flags=re.IGNORECASE,
+            )
+            and re.search(
+                r"\b(?:table|tables|data|record|records|row|rows)\b",
+                query,
+                flags=re.IGNORECASE,
+            )
+        )
+        if (
+            explicit_database_request or named_table_request or database_follow_up
+        ) and not explicit_csv_request:
+            return {"category": "database"}
+
+        response = llm.invoke(
+            "Classify the latest user request into exactly one category: "
+            "coding, weather, google_search, or database. Choose database for questions "
+            "about the connected PostgreSQL database or its tables and records. Choose "
+            "weather for current weather questions, including follow-ups about weather. "
+            "Choose google_search for questions needing web research or up-to-date facts. "
+            "Choose coding for programming and general requests, and for questions about "
+            "uploaded documents or CSVs. Return only the category label.\n\n"
+            f"Recent conversation:\n{prior_context}\n\n"
+            f"Latest user request: {query}"
+        )
+        if not isinstance(response.content, str):
+            raise TypeError("The question classifier returned non-text content.")
+
+        category = response.content.strip().lower().strip("`'\". \t\r\n")
+        if category not in {"coding", "weather", "google_search", "database"}:
+            raise ValueError(
+                f"The question classifier returned an unsupported category: {category!r}"
+            )
+        return {"category": category}
+
+    def coding_node(state: FlowState) -> dict[str, list[Any]]:
+        general_agent = create_general_agent()
+        result = general_agent.invoke(
+            {"messages": state["messages"]},
+            context=state["location_context"],
+        )
+        return {"messages": [result["messages"][-1]]}
+
+    def weather_node(state: FlowState) -> dict[str, list[Any]]:
+        result = weather_agent.invoke(
+            {"messages": state["messages"]},
+            context=state["location_context"],
+        )
+        return {"messages": [result["messages"][-1]]}
+
+    def googleSearch_node(state: FlowState) -> dict[str, list[Any]]:
+        result = google_agent.invoke({"messages": state["messages"]})
+        return {"messages": [result["messages"][-1]]}
+
+    def database_node(state: FlowState) -> dict[str, list[Any]]:
+        database_agent = create_database_agent()
+        user_messages = []
+        for message in state["messages"]:
+            if isinstance(message, dict):
+                is_user_message = message.get("role") == "user"
+            else:
+                is_user_message = getattr(message, "type", None) == "human"
+            if is_user_message:
+                user_messages.append(message)
+        if not user_messages:
+            raise ValueError("Cannot query the database without a user message.")
+
+        result = database_agent.invoke({"messages": user_messages})
+        return {"messages": [result["messages"][-1]]}
+
+    def route(state: FlowState) -> str:
+        return state["category"]
+
+    graph = StateGraph(FlowState)
+    graph.add_node("CheckQuestionCatagory", CheckQuestionCatagory)
+    graph.add_node("coding", coding_node)
+    graph.add_node("weather", weather_node)
+    graph.add_node("google_search", googleSearch_node)
+    graph.add_node("database", database_node)
+
+    graph.add_edge(START, "CheckQuestionCatagory")
+    graph.add_conditional_edges(
+        "CheckQuestionCatagory",
+        route,
+        {
+            "coding": "coding",
+            "weather": "weather",
+            "google_search": "google_search",
+            "database": "database",
+        },
+    )
+    graph.add_edge("coding", END)
+    graph.add_edge("weather", END)
+    graph.add_edge("google_search", END)
+    graph.add_edge("database", END)
+
+    return graph.compile()
 
 
 # RAG: Load, split, and index uploaded PDF documents
@@ -702,9 +892,6 @@ else:
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
-if "thread_id" not in st.session_state:
-    st.session_state.thread_id = str(uuid.uuid4())
-
 for message in st.session_state.messages:
     st.chat_message(message["role"]).markdown(message["content"])
 
@@ -758,9 +945,26 @@ if query:
             )
     else:
         try:
-            # AGENT INVOCATION: Send the user question to the LLM agent
+            # GRAPH INVOCATION: Route the user question to its specialist.
             retrieve_context = st.session_state.rag_retrieve_tool
-            agent = create_qna_agent(retrieve_context)
+            graph = create_qna_graph(retrieve_context)
+            result = graph.invoke(
+                {
+                    "messages": st.session_state.messages,
+                    "location_context": LocationContext(
+                        latitude=(
+                            _coordinates.get("latitude")
+                            if isinstance(_coordinates, dict)
+                            else None
+                        ),
+                        longitude=(
+                            _coordinates.get("longitude")
+                            if isinstance(_coordinates, dict)
+                            else None
+                        ),
+                    ),
+                },
+            )
         except ClientError as error:
             st.error(
                 f"Could not load tools from MCP Toolbox at {TOOLBOX_URL}. "
@@ -769,14 +973,6 @@ if query:
             )
             st.stop()
 
-        result = agent.invoke(
-            {"messages": [{"role": "user", "content": query}]},
-            {"configurable": {"thread_id": st.session_state.thread_id}},
-            context=LocationContext(
-                latitude=_coordinates.get("latitude") if isinstance(_coordinates, dict) else None,
-                longitude=_coordinates.get("longitude") if isinstance(_coordinates, dict) else None,
-            ),
-        )
         answer = result["messages"][-1].content
 
     st.session_state.messages.append({"role": "assistant", "content": answer})
